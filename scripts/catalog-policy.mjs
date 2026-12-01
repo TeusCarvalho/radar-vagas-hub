@@ -1,4 +1,5 @@
 import { WINDOW_DAYS } from "./collector-standard.mjs";
+import { EXPECTED_SOURCES, validateSourceCoverage } from "./source-availability.mjs";
 
 // A política do catálogo é uniforme mesmo que uma fonte tenha estratégia de
 // busca diferente. Não altera o timestamp de publicação disponibilizado na fonte.
@@ -52,11 +53,53 @@ export function publicationExclusionReason(job, nowMs = Date.now(), expectedSour
   const timestamp = Date.parse(published);
   if (!Number.isFinite(timestamp)) return "invalid_publication_date";
   if (timestamp > nowMs) return "future_publication_date";
-  if (nowMs - timestamp > CATALOG_WINDOW_DAYS * DAY_MS) return "outside_window";
 
   const provenance = String(job.published_at_source ?? "").trim();
   if (!TRUSTED_DATE_SOURCES[source].has(provenance)) {
     return "unverified_publication_date";
   }
+  if (nowMs - timestamp > CATALOG_WINDOW_DAYS * DAY_MS) return "outside_window";
   return null;
+}
+
+/**
+ * Revalida a janela no instante do sync: vagas podem expirar após o merge.
+ * Somente expiração com data confiável é descartada; demais erros bloqueiam
+ * a carga. A cobertura é verificada novamente sobre as vagas elegíveis.
+ */
+export function prepareSyncCatalog(jobs, { nowMs = Date.now(), allowMissingInfojobs = false } = {}) {
+  if (!Array.isArray(jobs) || jobs.length === 0) {
+    throw new Error("Catálogo vazio ou inválido. Sincronização cancelada.");
+  }
+  if (!Number.isFinite(nowMs)) throw new Error("Referência temporal inválida.");
+
+  const eligible = [];
+  const expired = [];
+  const invalid = [];
+  const sourceCounts = Object.fromEntries(EXPECTED_SOURCES.map((source) => [source, 0]));
+
+  for (const job of jobs) {
+    const publicationReason = publicationExclusionReason(job, nowMs);
+    const missingRequired = !job?.external_id || !job?.title || !job?.company || !job?.application_url;
+    if (publicationReason === "outside_window" && !missingRequired) {
+      expired.push(job);
+    } else if (publicationReason || missingRequired) {
+      invalid.push({ job, reason: missingRequired && publicationReason === "outside_window"
+        ? "missing_required_field" : publicationReason ?? "missing_required_field" });
+    } else {
+      eligible.push(job);
+      sourceCounts[job.source] += 1;
+    }
+  }
+
+  if (invalid.length > 0) {
+    const sample = invalid.slice(0, 5)
+      .map(({ job, reason }) => `${job?.source ?? "?"}:${job?.external_id ?? "?"} (${reason})`);
+    throw new Error(`${invalid.length} vagas inválidas: ${sample.join(", ")}. Sincronização cancelada.`);
+  }
+  if (eligible.length === 0) {
+    throw new Error("Catálogo sem vagas elegíveis. Sincronização cancelada.");
+  }
+  const coverage = validateSourceCoverage(sourceCounts, { allowMissingInfojobs });
+  return { jobs: eligible, expired, sourceCounts, coverage };
 }
