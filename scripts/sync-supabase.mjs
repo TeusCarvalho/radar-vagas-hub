@@ -3,8 +3,7 @@ import path from "node:path";
 import process from "node:process";
 import { fileURLToPath } from "node:url";
 import { createClient } from "@supabase/supabase-js";
-import { CATALOG_WINDOW_DAYS, publicationExclusionReason } from "./catalog-policy.mjs";
-import { EXPECTED_SOURCES, validateSourceCoverage } from "./source-availability.mjs";
+import { CATALOG_WINDOW_DAYS, prepareSyncCatalog } from "./catalog-policy.mjs";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -118,49 +117,6 @@ async function readJobs() {
   return jobs;
 }
 
-function countSources(jobs) {
-  const counts = Object.fromEntries(EXPECTED_SOURCES.map((source) => [source, 0]));
-
-  for (const job of jobs) {
-    if (job?.source in counts) {
-      counts[job.source] += 1;
-    }
-  }
-
-  return counts;
-}
-
-function validateCatalog(jobs, allowMissingInfojobs = false) {
-  if (jobs.length === 0) {
-    throw new Error("Catálogo vazio. Sincronização cancelada.");
-  }
-
-  const sourceCounts = countSources(jobs);
-  const coverage = validateSourceCoverage(sourceCounts, { allowMissingInfojobs });
-
-  const nowMs = Date.now();
-  const invalid = jobs
-    .map((job) => ({
-      job,
-      reason:
-        publicationExclusionReason(job, nowMs) ??
-        (!job?.external_id || !job?.title || !job?.company || !job?.application_url
-          ? "missing_required_field"
-          : null),
-    }))
-    .filter(({ reason }) => reason !== null);
-
-  if (invalid.length > 0) {
-    const sample = invalid.slice(0, 5)
-      .map(({ job, reason }) => `${job?.source ?? "?"}:${job?.external_id ?? "?"} (${reason})`);
-    throw new Error(
-      `${invalid.length} vagas não cumprem a política de ${CATALOG_WINDOW_DAYS} dias: ${sample.join(", ")}. Sincronização cancelada.`,
-    );
-  }
-
-  return { sourceCounts, coverage };
-}
-
 function dbPayload(job, syncStartedAt) {
   return {
     source: job.source,
@@ -251,14 +207,18 @@ async function main() {
 
   const apply = process.argv.includes("--apply");
   const allowMissingInfojobs = process.env.RADAR_ALLOW_MISSING_INFOJOBS === "true";
-  const jobs = await readJobs();
-  const { sourceCounts, coverage } = validateCatalog(jobs, allowMissingInfojobs);
+  const rawJobs = await readJobs();
+  const { jobs, expired, sourceCounts, coverage } = prepareSyncCatalog(rawJobs, { allowMissingInfojobs });
+  if (expired.length > 0) {
+    const sample = expired.slice(0, 5).map((job) => `${job.source}:${job.external_id}`);
+    console.warn(`Vagas expiradas descartadas antes do upsert: ${expired.length}/${rawJobs.length}. Amostra: ${sample.join(", ")}`);
+  }
 
   console.log("====================================");
   console.log("Radar Vagas - Sync Supabase");
   console.log("====================================");
   console.log(`Arquivo: ${INPUT_FILE}`);
-  console.log(`Vagas: ${jobs.length}`);
+  console.log(`Vagas elegíveis: ${jobs.length}/${rawJobs.length} | expiradas: ${expired.length}`);
   console.table(sourceCounts);
   console.log(`Carga: ${coverage.partial ? "PARCIAL: InfoJobs omitido" : "INTEGRAL: seis fontes"}`);
 
